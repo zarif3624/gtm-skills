@@ -45,6 +45,38 @@ def commit_error(commit: str, root: Path) -> str | None:
     return None
 
 
+def commit_errors(commits: list[str], root: Path) -> dict[str, str | None]:
+    """commit_error() for many commits with two Git calls instead of two per commit."""
+    unique = list(dict.fromkeys(commits))
+    if not unique:
+        return {}
+    resolved = subprocess.run(
+        ["git", "cat-file", "--batch-check=%(objectname) %(objecttype)"],
+        cwd=root,
+        check=False,
+        capture_output=True,
+        text=True,
+        input="".join(f"{commit}^{{commit}}\n" for commit in unique),
+    )
+    history = subprocess.run(
+        ["git", "rev-list", "HEAD"], cwd=root, check=False, capture_output=True, text=True
+    )
+    lines = resolved.stdout.splitlines()
+    if resolved.returncode or history.returncode or len(lines) != len(unique):
+        return {commit: commit_error(commit, root) for commit in unique}
+    ancestors = set(history.stdout.split())
+    results: dict[str, str | None] = {}
+    for commit, line in zip(unique, lines):
+        name, _, kind = line.partition(" ")
+        if kind != "commit":
+            results[commit] = "commit is not available in the repository"
+        elif name not in ancestors:
+            results[commit] = "commit is not an ancestor of HEAD"
+        else:
+            results[commit] = None
+    return results
+
+
 def report_paths(root: Path) -> list[Path]:
     paths = sorted((root / "evals" / "results").rglob("*.json"))
     routing = sorted((root / "evals" / "routing" / "results").glob("*.json"))
@@ -79,39 +111,75 @@ def report_skills(report: dict[str, Any], root: Path) -> list[str]:
     return skills
 
 
+class WorkingTreeDiff:
+    """Answer "did this path change since commit X?" with one Git call per commit.
+
+    The checks below compare many paths against a few commits. Asking Git once
+    per commit for every changed path, and once for every untracked path, gives
+    the same answers as one `git diff --quiet` and `git ls-files` per path at a
+    fraction of the process starts.
+    """
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self._changed: dict[str, tuple[frozenset[str], str | None]] = {}
+        self._untracked: tuple[frozenset[str], str | None] | None = None
+
+    def _git_paths(self, args: list[str], failure: str) -> tuple[frozenset[str], str | None]:
+        result = subprocess.run(
+            ["git", *args], cwd=self.root, check=False, capture_output=True
+        )
+        if result.returncode:
+            return frozenset(), result.stderr.decode(errors="replace").strip() or failure
+        return frozenset(item.decode() for item in result.stdout.split(b"\0") if item), None
+
+    def changed(self, commit: str) -> tuple[frozenset[str], str | None]:
+        if commit not in self._changed:
+            self._changed[commit] = self._git_paths(
+                ["diff", "--name-only", "--no-renames", "-z", commit, "--"],
+                "git diff failed",
+            )
+        return self._changed[commit]
+
+    def untracked(self) -> tuple[frozenset[str], str | None]:
+        if self._untracked is None:
+            self._untracked = self._git_paths(
+                ["ls-files", "--others", "--exclude-standard", "-z"],
+                "git ls-files failed",
+            )
+        return self._untracked
+
+
+def _covers(paths: frozenset[str], relative: str) -> bool:
+    prefix = relative.rstrip("/")
+    return any(path == prefix or path.startswith(prefix + "/") for path in paths)
+
+
 def repository_path_changed(
-    commit: str, relative: str, root: Path
+    commit: str, relative: str, root: Path, tree: WorkingTreeDiff | None = None
 ) -> tuple[bool, str | None]:
     """Compare a tested path with the current tracked and untracked tree."""
-    compared = subprocess.run(
-        ["git", "diff", "--quiet", commit, "--", relative],
-        cwd=root,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    if compared.returncode not in {0, 1}:
-        return False, compared.stderr.strip() or "git diff failed"
-    untracked = subprocess.run(
-        ["git", "ls-files", "--others", "--exclude-standard", "--", relative],
-        cwd=root,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    if untracked.returncode:
-        return False, untracked.stderr.strip() or "git ls-files failed"
-    return compared.returncode == 1 or bool(untracked.stdout.strip()), None
+    tree = tree or WorkingTreeDiff(root)
+    changed, error = tree.changed(commit)
+    if error:
+        return False, error
+    untracked, error = tree.untracked()
+    if error:
+        return False, error
+    return _covers(changed, relative) or _covers(untracked, relative), None
 
 
-def skill_content_changed(commit: str, skill: str, root: Path) -> tuple[bool, str | None]:
-    return repository_path_changed(commit, f"skills/{skill}", root)
+def skill_content_changed(
+    commit: str, skill: str, root: Path, tree: WorkingTreeDiff | None = None
+) -> tuple[bool, str | None]:
+    return repository_path_changed(commit, f"skills/{skill}", root, tree)
 
 
 def validate_current_behavioral_freshness(root: Path = ROOT) -> tuple[int, list[str]]:
     """Require each current report to test the present contents of every target skill."""
     root = root.resolve()
     errors: list[str] = []
+    tree = WorkingTreeDiff(root)
     current = current_behavioral_reports(root)
     for path, report in current:
         try:
@@ -122,7 +190,7 @@ def validate_current_behavioral_freshness(root: Path = ROOT) -> tuple[int, list[
             errors.append(f"{path.relative_to(root)} cannot resolve tested skills: {error}")
             continue
         definition_changed, definition_error = repository_path_changed(
-            commit, case_path, root
+            commit, case_path, root, tree
         )
         if definition_error:
             errors.append(
@@ -135,7 +203,7 @@ def validate_current_behavioral_freshness(root: Path = ROOT) -> tuple[int, list[
                 f"commit {commit}"
             )
         for skill in skills:
-            changed, comparison_error = skill_content_changed(commit, skill, root)
+            changed, comparison_error = skill_content_changed(commit, skill, root, tree)
             if comparison_error:
                 errors.append(
                     f"{path.relative_to(root)} cannot compare skills/{skill} at {commit}: "
@@ -174,6 +242,32 @@ def current_routing_metadata(root: Path) -> list[tuple[str, str]]:
     return metadata
 
 
+def blobs_at_commit(commit: str, paths: list[str], root: Path) -> list[str]:
+    """Read several files at one commit with a single `git cat-file --batch`."""
+    if not paths:
+        return []
+    result = subprocess.run(
+        ["git", "cat-file", "--batch"],
+        cwd=root,
+        check=False,
+        capture_output=True,
+        input="".join(f"{commit}:{path}\n" for path in paths).encode(),
+    )
+    if result.returncode:
+        raise OSError(result.stderr.decode(errors="replace").strip() or "git cat-file failed")
+    out, texts, offset = result.stdout, [], 0
+    for path in paths:
+        end = out.index(b"\n", offset)
+        header = out[offset:end].decode(errors="replace").split()
+        offset = end + 1
+        if len(header) != 3 or header[1] != "blob":
+            raise OSError(f"git show failed for {path}")
+        size = int(header[2])
+        texts.append(out[offset : offset + size].decode("utf-8"))
+        offset += size + 1
+    return texts
+
+
 def routing_metadata_at_commit(commit: str, root: Path) -> list[tuple[str, str]]:
     listed = subprocess.run(
         ["git", "ls-tree", "-r", "--name-only", commit, "--", "skills"],
@@ -190,17 +284,8 @@ def routing_metadata_at_commit(commit: str, root: Path) -> list[tuple[str, str]]
         if item.startswith("skills/") and item.count("/") == 2 and item.endswith("/SKILL.md")
     )
     metadata: list[tuple[str, str]] = []
-    for path in paths:
-        shown = subprocess.run(
-            ["git", "show", f"{commit}:{path}"],
-            cwd=root,
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        if shown.returncode:
-            raise OSError(shown.stderr.strip() or f"git show failed for {path}")
-        frontmatter, _body, errors = parse_frontmatter(shown.stdout)
+    for path, text in zip(paths, blobs_at_commit(commit, paths, root)):
+        frontmatter, _body, errors = parse_frontmatter(text)
         if errors:
             raise ValueError(f"{path} at {commit}: {'; '.join(errors)}")
         metadata.append((frontmatter["name"], frontmatter["description"]))
@@ -217,6 +302,7 @@ def validate_current_routing_freshness(root: Path = ROOT) -> tuple[int, list[str
     except (OSError, ValueError, KeyError) as error:
         return len(current), [f"cannot read current routing metadata: {error}"]
     metadata_cache: dict[str, list[tuple[str, str]]] = {}
+    tree = WorkingTreeDiff(root)
     for path, report in current:
         try:
             commit = report["run"]["repository_commit"]
@@ -226,7 +312,9 @@ def validate_current_routing_freshness(root: Path = ROOT) -> tuple[int, list[str
         except (OSError, ValueError, KeyError, TypeError) as error:
             errors.append(f"{path.relative_to(root)} cannot resolve routing inputs: {error}")
             continue
-        corpus_changed, corpus_error = repository_path_changed(commit, corpus_path, root)
+        corpus_changed, corpus_error = repository_path_changed(
+            commit, corpus_path, root, tree
+        )
         if corpus_error:
             errors.append(
                 f"{path.relative_to(root)} cannot compare {corpus_path} at {commit}: "
@@ -247,9 +335,8 @@ def validate_current_routing_freshness(root: Path = ROOT) -> tuple[int, list[str
 
 def validate_report_commits(root: Path = ROOT) -> tuple[int, list[str]]:
     errors: list[str] = []
-    checked: dict[str, str | None] = {}
-    paths = report_paths(root)
-    for path in paths:
+    references: list[tuple[Path, str]] = []
+    for path in report_paths(root):
         try:
             report = load_json(path)
             commit = report["run"]["repository_commit"]
@@ -258,13 +345,14 @@ def validate_report_commits(root: Path = ROOT) -> tuple[int, list[str]]:
         except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as error:
             errors.append(f"{path.relative_to(root)} cannot resolve commit: {error}")
             continue
-        if commit not in checked:
-            checked[commit] = commit_error(commit, root)
+        references.append((path, commit))
+    checked = commit_errors([commit for _, commit in references], root)
+    for path, commit in references:
         if checked[commit]:
             errors.append(
                 f"{path.relative_to(root)} references {commit}: {checked[commit]}"
             )
-    return len(set(checked)), errors
+    return len(checked), errors
 
 
 def main() -> int:
