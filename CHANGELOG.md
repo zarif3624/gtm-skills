@@ -4,6 +4,10 @@ All notable project changes are documented here. The project uses semantic versi
 
 ## Unreleased
 
+### Changed
+
+- `scripts/validate_report_commits.py` now asks Git once per tested commit instead of once per path, and resolves every report commit in one batch. Its output is unchanged; on a full clone it runs in about 1.5s instead of about 13.5s.
+
 ## 0.1.8 - 2026-09-11
 
 ### Changed
